@@ -1,7 +1,10 @@
 // A small client of `dart language-server` (LSP over stdio), for the Dart IDE editor.
 import { spawn } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
+import { stripVTControlCharacters } from 'node:util'
 import { killTree } from '../core/processes.mjs'
+
+const FIRST_ANALYSIS_TIMEOUT = 30_000
 
 // Content-Length counts bytes, so the stream is framed before it is decoded.
 export function frameReader(onMessage) {
@@ -25,18 +28,32 @@ export function frameReader(onMessage) {
   }
 }
 
-export async function startLanguageServer({ dart, root, onDiagnostics }) {
+// FVM talks on the same streams: it asks to install a missing SDK, or downloads it, before Dart ever runs.
+export function startupError(output) {
+  const lines = stripVTControlCharacters(output)
+    .split(/[\r\n]+/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+  const reason = lines.find((line) => /not installed|not found/i.test(line)) ?? lines.at(-1)
+  return ['The Dart language server did not start', reason].filter(Boolean).join(': ')
+}
+
+export async function startLanguageServer({ dart, root, onDiagnostics, startTimeout = 60_000 }) {
   const child = spawn(`${dart} language-server --protocol=lsp --client-id=orca-flutter`, {
     cwd: root,
     shell: true,
     windowsHide: true,
     detached: process.platform !== 'win32',
-    stdio: ['pipe', 'pipe', 'ignore']
+    stdio: 'pipe'
   })
   let next = 1
   let open = true
   const pending = new Map()
   const versions = new Map() // uri -> { version, text }
+  let started = false
+  let output = '' // what the command printed before the server answered
+  let analysisDone
+  const analyzed = new Promise((resolve) => (analysisDone = resolve))
   let applied = null // edits the server asked to apply while a command ran
 
   const send = (message) => {
@@ -57,6 +74,7 @@ export async function startLanguageServer({ dart, root, onDiagnostics }) {
     })
   const stopped = () => {
     open = false
+    analysisDone()
     for (const { reject, timer } of pending.values()) {
       clearTimeout(timer)
       reject(new Error('The Dart language server stopped'))
@@ -64,7 +82,16 @@ export async function startLanguageServer({ dart, root, onDiagnostics }) {
     pending.clear()
   }
 
-  child.on('exit', stopped)
+  const keepOutput = (chunk) => {
+    if (started) return
+    output = (output + chunk).slice(-8000)
+    // FVM may be downloading the SDK, so only a silent command times out.
+    for (const { timer } of pending.values()) timer.refresh()
+  }
+  child.stdout.on('data', keepOutput)
+  child.stderr.on('data', keepOutput)
+  // 'close' comes after the last output, 'exit' may not.
+  child.on('close', stopped)
   child.on('error', stopped)
   child.stdin.on('error', () => {})
   child.stdout.on(
@@ -80,6 +107,7 @@ export async function startLanguageServer({ dart, root, onDiagnostics }) {
         return send({ id: message.id, result })
       }
       if (message.method === 'textDocument/publishDiagnostics') return onDiagnostics?.(message.params.uri, message.params.diagnostics)
+      if (message.method === '$/analyzerStatus' && message.params.isAnalyzing === false) return analysisDone()
       const waiting = pending.get(message.id)
       if (!waiting) return
       pending.delete(message.id)
@@ -89,29 +117,40 @@ export async function startLanguageServer({ dart, root, onDiagnostics }) {
     })
   )
 
-  await request(
-    'initialize',
-    {
-      processId: process.pid,
-      rootUri: pathToFileURL(root).toString(),
-      capabilities: {
-        workspace: { applyEdit: true, configuration: true, workspaceEdit: { documentChanges: true } },
-        textDocument: {
-          completion: { completionItem: { snippetSupport: false, resolveSupport: { properties: ['additionalTextEdits'] } } },
-          hover: { contentFormat: ['plaintext'] },
-          publishDiagnostics: {},
-          codeAction: { codeActionLiteralSupport: { codeActionKind: { valueSet: ['quickfix', 'refactor', 'source'] } } }
+  try {
+    await request(
+      'initialize',
+      {
+        processId: process.pid,
+        rootUri: pathToFileURL(root).toString(),
+        capabilities: {
+          workspace: { applyEdit: true, configuration: true, workspaceEdit: { documentChanges: true } },
+          textDocument: {
+            completion: { completionItem: { snippetSupport: false, resolveSupport: { properties: ['additionalTextEdits'] } } },
+            hover: { contentFormat: ['plaintext'] },
+            publishDiagnostics: {},
+            codeAction: { codeActionLiteralSupport: { codeActionKind: { valueSet: ['quickfix', 'refactor', 'source'] } } }
+          }
         }
-      }
-    },
-    60_000
-  )
+      },
+      startTimeout
+    )
+  } catch {
+    stopped()
+    killTree(child.pid)
+    throw new Error(startupError(output))
+  }
+  started = true
   send({ method: 'initialized', params: {} })
+  // A server that never reports its status must not block the editor.
+  setTimeout(analysisDone, FIRST_ANALYSIS_TIMEOUT).unref()
 
   return {
     get open() {
       return open
     },
+    // Settles once the workspace was analyzed for the first time, or the server stopped.
+    analyzed,
     // Keeps the server's copy of an open document equal to the editor's.
     sync(uri, text) {
       const known = versions.get(uri)

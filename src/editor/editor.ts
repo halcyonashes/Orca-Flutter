@@ -1,4 +1,4 @@
-// The Dart IDE editor, laid out like DartPad: CodeMirror on the left, problems and the run console on the right.
+// The Dart IDE editor: CodeMirror over the full width, with answers and the paused debugger in a popup.
 // Language features come from the Dart language server and the VM debugger in the worker.
 import {
   Decoration,
@@ -44,24 +44,16 @@ const css = `
   button, input { font: inherit; color: inherit; background: var(--orca-muted, transparent); border: 1px solid var(--orca-border); border-radius: 6px; padding: 3px 10px; }
   button:disabled { opacity: .4; }
   button.run { background: var(--orca-accent, #3b82f6); color: var(--orca-accent-foreground, #fff); font-weight: 600; }
-  .main { flex: 1; display: flex; min-height: 0; }
-  .code { flex: 3; min-width: 0; }
-  .side { flex: 2; display: flex; flex-direction: column; min-width: 0; border-left: 1px solid var(--orca-border); }
-  .side section { display: flex; flex-direction: column; min-height: 0; border-bottom: 1px solid var(--orca-border); }
-  .side section:empty { display: none; }
-  .side h4 { margin: 0; padding: 6px 8px; font-size: 11px; text-transform: uppercase; opacity: .7; }
-  .info { max-height: 50%; overflow: auto; padding: 0 8px 8px; }
-  .info h4 { padding-left: 0; }
-  .info button, .problems button { display: block; width: 100%; text-align: left; margin-bottom: 2px; }
-  .problems { max-height: 30%; }
-  .problems div { overflow: auto; padding: 0 8px 6px; }
-  .console { flex: 1; }
-  .console pre { flex: 1; overflow: auto; margin: 0; padding: 0 8px 8px; }
+  .main { position: relative; flex: 1; display: flex; min-height: 0; }
+  .code { flex: 1; min-width: 0; }
+  .info { position: absolute; top: 8px; right: 20px; z-index: 10; width: min(420px, calc(100% - 40px)); max-height: calc(100% - 28px); overflow: auto; padding: 0 8px 8px; background: var(--orca-background); border: 1px solid var(--orca-border); border-radius: 8px; box-shadow: 0 4px 16px rgb(0 0 0 / .3); }
+  .info:empty { display: none; }
+  .info h4 { margin: 0; padding: 6px 0; font-size: 11px; text-transform: uppercase; opacity: .7; }
+  .info button { display: block; width: 100%; text-align: left; margin-bottom: 2px; }
   pre { white-space: pre-wrap; word-break: break-word; margin: 0 0 6px; font: 12px/1.5 var(--orca-font-mono, ui-monospace, monospace); }
   .status { border-top: 1px solid var(--orca-border); padding: 2px 8px; max-height: 60px; overflow: auto; font-size: 12px; opacity: .8; }
   .dot { cursor: pointer; color: var(--orca-destructive, #e5484d); padding: 0 3px; }
   .hover { max-width: 520px; max-height: 260px; overflow: auto; margin: 0; padding: 6px 8px; }
-  @media (max-width: 700px) { .main { flex-direction: column; } .side { border-left: 0; border-top: 1px solid var(--orca-border); } }
 `
 
 const theme = EditorView.theme({
@@ -134,10 +126,8 @@ async function start(): Promise<void> {
   // CodeMirror keeps "\n"; a CRLF file must be written back as it was.
   const crlf = session.value.includes('\r\n')
 
-  const info = element('section')
-  const problemList = element('div')
-  const problems = element('section', { className: 'problems' }, element('h4', {}, 'Problems'), problemList)
-  const output = element('pre')
+  const info = element('section', { className: 'info' })
+  info.setAttribute('aria-label', 'Details')
   const status = element('div', { className: 'status' })
   status.setAttribute('role', 'status')
 
@@ -204,12 +194,6 @@ async function start(): Promise<void> {
         })
       )
     )
-    problemList.replaceChildren(
-      ...diagnostics.map((d) =>
-        element('button', { onclick: () => goTo(d.range.start) }, `${d.severity === 1 ? '✖' : '⚠'} ${d.range.start.line + 1}: ${d.message}`)
-      )
-    )
-    if (diagnostics.length === 0) problemList.textContent = 'No problems'
     say(file ?? '')
   }
 
@@ -265,11 +249,17 @@ async function start(): Promise<void> {
     { hoverTime: 500 }
   )
 
-  // The info section shows one thing: the debugger while paused, or the last answer.
+  function closeInfo(): void {
+    info.replaceChildren()
+    view.focus()
+  }
+  info.onkeydown = (e) => {
+    if (e.key === 'Escape') closeInfo()
+  }
+
+  // The popup shows one thing: the debugger while paused, or the last answer.
   function show(title: string, ...children: Node[]): void {
-    info.replaceChildren(
-      ...(children.length ? [element('div', { className: 'info' }, element('h4', {}, title), ...children, element('button', { onclick: () => info.replaceChildren() }, 'Close'))] : [])
-    )
+    info.replaceChildren(...(children.length ? [element('h4', {}, title), ...children, element('button', { onclick: closeInfo }, 'Close')] : []))
   }
 
   const definition = () =>
@@ -485,18 +475,17 @@ async function start(): Promise<void> {
     } else if (wasPaused) info.replaceChildren()
   }
 
-  // The console is the run terminal of the focused workspace.
-  async function refreshConsole(): Promise<void> {
-    if (document.visibilityState !== 'visible') return
+  // The buttons and the debugger follow the run of the focused workspace.
+  async function refreshRun(): Promise<void> {
+    // Run shows its terminal, which can hide this editor before the debugger attaches.
+    if (document.visibilityState !== 'visible' && (!wantsDebug || debug.connected)) return
     try {
-      const { state, lines } = await request('editor.console')
-      const atEnd = output.scrollHeight - output.scrollTop - output.clientHeight < 8
-      output.textContent = lines.length ? lines.join('\n') : 'Press Run to see the output here'
-      if (atEnd) output.scrollTop = output.scrollHeight
+      const { state } = await request('editor.runState')
       reload.disabled = restart.disabled = stop.disabled = state === 'idle'
       if (wantsDebug && !debug.connected && state === 'running') await debugRequest('debug.attach')
-    } catch (error) {
-      output.textContent = error instanceof Error ? error.message : String(error)
+    } catch {
+      // Asked again in two seconds; a message here would keep replacing the status line.
+      reload.disabled = restart.disabled = stop.disabled = true
     }
   }
 
@@ -513,11 +502,10 @@ async function start(): Promise<void> {
   // The post carries the worker's absolute paths; ask for them relative to the workspace.
   orca.plugin.on('flutter.debug', () => void debugRequest('debug.state'))
 
-  const side = element('div', { className: 'side' }, info, problems, element('section', { className: 'console' }, element('h4', {}, 'Console'), output))
-  document.body.append(bar, element('div', { className: 'main' }, code, side), status)
+  document.body.append(bar, element('div', { className: 'main' }, code, info), status)
   drawDebugBar()
-  void refreshConsole()
-  setInterval(() => void refreshConsole(), 2000)
+  void refreshRun()
+  setInterval(() => void refreshRun(), 2000)
 
   await guard(async () => {
     say('Looking for this file in the workspace…')

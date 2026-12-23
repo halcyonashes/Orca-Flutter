@@ -73,8 +73,12 @@ export function createEditorService({ orca, workspace, focusedRun }) {
 
   async function languageServer() {
     const { root, ws } = await workspaceRoot()
-    if (server?.root !== root || (await server.promise.catch(() => null))?.open !== true) {
-      ;(await server?.promise.catch(() => null))?.stop()
+    const current = server
+    const usable = current?.root === root && (await current.promise.catch(() => null))?.open === true
+    // Another request may have replaced the server while this one waited.
+    if (server !== current) return server.root === root ? server.promise : languageServer()
+    if (!usable) {
+      current?.promise.then((old) => old.stop(), () => {})
       diagnostics.clear()
       server = {
         root,
@@ -136,8 +140,8 @@ export function createEditorService({ orca, workspace, focusedRun }) {
     const lsp = await languageServer()
     const uri = pathToFileURL(path).toString()
     lsp.sync(uri, text)
-    // A newly opened file answers nothing until the server has analyzed it, which its diagnostics tell.
-    for (let i = 0; i < 200 && !diagnostics.has(uri) && lsp.open; i++) await new Promise((done) => setTimeout(done, 100))
+    // Dart publishes nothing for a file without problems, so its diagnostics cannot tell that it is ready.
+    await lsp.analyzed
     return { lsp, uri, root, path, text }
   }
 

@@ -80,8 +80,8 @@ export function createSession(orca, onChange) {
     runningApp: createRunningApp({ workspace, runs, devTools }),
     editorHandlers: {
       ...editor.handlers,
-      'editor.run': async () => ({ message: await runs.start('run', undefined, { show: false }) }),
-      'editor.console': runs.consoleOutput
+      'editor.run': async () => ({ message: await runs.start('run') }),
+      'editor.runState': async () => ({ state: (await runs.focusedRun())?.state ?? 'idle' })
     }
   }
 }

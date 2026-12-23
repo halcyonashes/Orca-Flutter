@@ -162,12 +162,14 @@ test('a save path relative to the workspace reloads and resolves to the local fi
   assert.equal(await session.workspace.absolutePath({ workspaceId: 'A', path: 'lib/main.dart' }), resolve('lib/main.dart'))
 })
 
-test('the Dart IDE runs without taking the focus and reads the run terminal', async () => {
+test('the Dart IDE shows the run terminal and follows its state', async () => {
   const { session, host } = fixture()
-  host['terminal.focus'] = () => assert.fail('focused the terminal')
-  assert.deepEqual(await session.editorHandlers['editor.console'](), { state: 'idle', lines: [] })
+  let focused = 0
+  host['terminal.focus'] = () => (focused++, {})
+  assert.deepEqual(await session.editorHandlers['editor.runState'](), { state: 'idle' })
   await session.editorHandlers['editor.run']()
-  assert.deepEqual((await session.editorHandlers['editor.console']()).lines, ['Flutter run key commands.'])
+  assert.equal(focused, 1)
+  assert.equal((await session.editorHandlers['editor.runState']()).state, 'starting')
 })
 
 test('an old terminal read cannot end the next run', async () => {

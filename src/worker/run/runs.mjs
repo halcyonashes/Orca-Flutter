@@ -43,13 +43,12 @@ export function createRuns({ orca, workspace, configurations, selectedDevice, ch
     return runs.get(ctx?.workspaceId)
   }
 
-  // `show: false` leaves the focus where it is, for the Dart IDE editor, which draws the output itself.
-  async function start(kindId = 'run', target, { show = true } = {}) {
+  async function start(kindId = 'run', target) {
     const ws = target ?? (await workspace.focused())
     if (launching.has(ws.id)) throw new Error('A Flutter launch is already in progress.')
     launching.add(ws.id)
     try {
-      return await launch(kindId, ws, show)
+      return await launch(kindId, ws)
     } finally {
       launching.delete(ws.id)
     }
@@ -71,12 +70,11 @@ export function createRuns({ orca, workspace, configurations, selectedDevice, ch
     }
   }
 
-  async function launch(kindId, ws, show) {
+  async function launch(kindId, ws) {
     const kind = RUN_KINDS[kindId]
     focus(ws.id)
     const current = runs.get(ws.id)
     if (current) {
-      if (!show) return 'Already running'
       try {
         await orca.host.call('terminal.focus', { terminalId: current.terminalId })
         return 'Already running: showing its terminal'
@@ -99,7 +97,7 @@ export function createRuns({ orca, workspace, configurations, selectedDevice, ch
     // Record ownership before focus: a focus failure must not orphan a running command.
     const shownDevice = chosen?.deviceId ?? device?.name ?? null
     setRun(ws.id, { terminalId, workspaceId: ws.id, state: 'starting', links: {}, title: kind.title.replace('Flutter: ', ''), device: shownDevice, deviceId, mode: kind.mode, root: app.dir, workspace: ws.path })
-    if (show) await orca.host.call('terminal.focus', { terminalId })
+    await orca.host.call('terminal.focus', { terminalId })
     return text
   }
 
@@ -142,14 +140,6 @@ export function createRuns({ orca, workspace, configurations, selectedDevice, ch
     }
   }
 
-  // The run terminal of the focused workspace, for the Dart IDE console. Kept well under Orca's reply limit.
-  async function consoleOutput() {
-    const run = await focusedRun()
-    if (!run) return { state: 'idle', lines: [] }
-    const { lines } = await orca.host.call('terminal.read', { terminalId: run.terminalId, maxLines: 150 })
-    return { state: run.state, lines: lines.map((line) => line.slice(0, 300)) }
-  }
-
   // shortcut: failures are told apart by their text, so an identical failure that stays in the 60 lines read is
   // notified once. Revisit if repeated identical failures should notify again.
   async function notifyFailure(title, failure) {
@@ -188,7 +178,6 @@ export function createRuns({ orca, workspace, configurations, selectedDevice, ch
     sendKey,
     sendKeyTo,
     reloadForSave,
-    consoleOutput,
     focus,
     loadFocus,
     focusedId: () => focusedId,
